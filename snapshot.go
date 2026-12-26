@@ -1,6 +1,7 @@
 package qafterm
 
 import (
+	"encoding/binary"
 	"hash/fnv"
 	"image/color"
 
@@ -70,7 +71,8 @@ type Cell struct {
 // Row is one line of the terminal screen.
 type Row []Cell
 
-// Snapshot returns the current viewport: the visible screen rows.
+// Snapshot returns the current viewport: the visible screen rows. It records
+// those rows as the baseline for Damage.
 //
 // The walk holds emuMu for its whole duration: CellAt and Scrollback hand
 // out pointers into the emulator's live buffer memory, so reading their
@@ -81,68 +83,58 @@ func (s *Session) Snapshot() []Row {
 	defer s.emuMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.screenRows()
+	return s.recordViewport(s.screenRows())
 }
 
 // View returns the viewport rows scrolled up by the given number of lines.
-// A scroll of zero shows the live screen; larger values replace the top of
-// the screen with history lines. The result always has the terminal's
-// height.
+// Scroll is clamped between zero (the live screen) and the number of buffered
+// history lines (the oldest view). The result always has the terminal's
+// height. View records the returned rows as the baseline for Damage.
 func (s *Session) View(scroll int) []Row {
 	s.emuMu.Lock()
 	defer s.emuMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	height := s.emu.Height()
-	if scroll <= 0 {
-		return s.screenRows()
-	}
 	history := s.emu.ScrollbackLen()
-	take := scroll
-	if take > history {
-		take = history
+	scroll = min(scroll, history)
+	if scroll <= 0 {
+		return s.recordViewport(s.screenRows())
 	}
-	if take > height {
-		take = height
-	}
+	height := s.emu.Height()
+	take := min(scroll, height)
+	start := history - scroll
 	out := make([]Row, 0, height)
-	for i := history - take; i < history; i++ {
-		out = append(out, s.historyRow(i))
+	for i := range take {
+		out = append(out, s.historyRow(start+i))
 	}
-	screen := s.screenRows()
 	// Fill the rest of the viewport with the top of the screen.
-	if len(out) < height && len(screen) > 0 {
-		out = append(out, screen[:height-len(out)]...)
+	if take < height {
+		out = append(out, s.screenRows()[:height-take]...)
 	}
-	for len(out) < height {
-		out = append(out, nil)
-	}
-	return out
+	return s.recordViewport(out)
 }
 
-// Damage reports which screen rows changed since the previous call to
-// Snapshot or View. The returned indices are relative to the visible screen;
-// a scrolled viewport should be repainted in full.
+func (s *Session) recordViewport(rows []Row) []Row {
+	s.hashes = s.hashes[:0]
+	for _, row := range rows {
+		s.hashes = append(s.hashes, hashRow(row))
+	}
+	return rows
+}
+
+// Damage reports which live screen rows differ from the viewport last returned
+// by Snapshot or View. Before the first render or after a resize, it reports
+// all rows. Damage does not update the baseline; repaint scrolled views in full.
 func (s *Session) Damage() []int {
 	s.emuMu.Lock()
 	defer s.emuMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows := s.screenRows()
-	height := s.emu.Height()
-	if len(s.hashes) != height {
-		// The screen was resized: everything must be repainted.
-		s.hashes = make([]uint64, height)
-		for i := range s.hashes {
-			s.hashes[i] = 0
-		}
-	}
 	var changed []int
-	for i := 0; i < height && i < len(rows); i++ {
-		h := hashRow(rows[i])
-		if h != s.hashes[i] {
+	for i, row := range rows {
+		if len(s.hashes) != len(rows) || hashRow(row) != s.hashes[i] {
 			changed = append(changed, i)
-			s.hashes[i] = h
 		}
 	}
 	return changed
@@ -260,16 +252,21 @@ func (s *Session) paletteIndex(r, g, b uint32) (int, bool) {
 func hashRow(row Row) uint64 {
 	h := fnv.New64a()
 	for _, c := range row {
+		var size [binary.MaxVarintLen64]byte
+		_, _ = h.Write(binary.AppendUvarint(size[:0], uint64(len(c.Text))))
 		_, _ = h.Write([]byte(c.Text))
-		var buf [8]byte
-		buf[0] = byte(c.Width)
-		buf[1] = byte(c.FG.Kind)
-		buf[2] = c.FG.Index
-		buf[3] = byte(c.BG.Kind)
-		buf[4] = byte(c.FG.R)
-		buf[5] = byte(c.FG.G)
-		buf[6] = byte(c.FG.B)
-		buf[7] = byte(c.BG.R)
+		buf := [...]byte{
+			byte(c.Width),
+			byte(c.FG.Kind), c.FG.Index, c.FG.R, c.FG.G, c.FG.B,
+			byte(c.BG.Kind), c.BG.Index, c.BG.R, c.BG.G, c.BG.B,
+			byte(c.Underline),
+			0,
+		}
+		for i, attr := range [...]bool{c.Bold, c.Faint, c.Italic, c.Blink, c.Reverse, c.Conceal, c.Strike} {
+			if attr {
+				buf[len(buf)-1] |= 1 << i
+			}
+		}
 		_, _ = h.Write(buf[:])
 	}
 	return h.Sum64()

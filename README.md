@@ -50,8 +50,7 @@ defer ses.Close()
 
 for {
     rows := ses.View(0)          // viewport rows (scroll up with View(n))
-    changed := ses.Damage()      // row indices that changed since last call
-    render(rows, changed)
+    render(rows)
     time.Sleep(16 * time.Millisecond)
 }
 ```
@@ -73,16 +72,17 @@ _ = ses.Mouse(qafterm.MouseEvent{
 | Symbol | Purpose |
 |---|---|
 | `Start(Config) (*Session, error)` | Launch a shell in a PTY. |
-| `Session.Write/Key/Text/Paste/Mouse` | Send input to the shell. |
+| `Session.Key/Text/Paste/Mouse` | Send input to the shell. |
 | `Session.Snapshot() []Row` | The visible screen as styled cells. |
 | `Session.View(scroll int) []Row` | The viewport, scrolled up into history. |
-| `Session.Damage() []int` | Screen rows changed since the last call. |
+| `Session.Damage() []int` | Live screen rows that differ from the last `Snapshot()` or `View()`. |
 | `Session.Resize(cols, rows int) error` | Resize the terminal and inform the shell. |
 | `Session.Title() string` | The last window title the program set. |
 | `Session.AltScreen() bool` | Whether the program uses the alternate screen. |
 | `Session.ScrollbackLen() int` | Number of buffered history lines. |
 | `Session.Focus() / Blur()` | Focus events (mode 1004). |
-| `Session.Done() <-chan struct{}` | Closed when the shell exits. |
+| `Session.Done() <-chan struct{}` | Closed after the shell is reaped and the PTY output pump finishes. |
+| `Session.ExitCode() (int, bool)` | Shell exit code and whether it is available; `-1` if terminated by a signal. |
 
 ### Types
 
@@ -101,7 +101,10 @@ _ = ses.Mouse(qafterm.MouseEvent{
 - **No upstream types leak.** The public API is defined here, so the emulator
   can be replaced later without a breaking change for users.
 - **Damage is computed by the host layer.** Row fingerprints make it a single
-  comparison per row; a host repaints only the rows that changed.
+  comparison per row. Call `Damage()` before capturing the next viewport to
+  inspect changes without clearing them. Output can arrive between separate
+  calls, so repaint from the full captured viewport if you need both to reflect
+  the same frame. Repaint scrolled views in full.
 - **Keys go through the emulator.** The emulator owns the terminal's modes
   (application cursor keys, keypad mode, mouse reporting), so key encoding
   stays correct without duplicating that logic.

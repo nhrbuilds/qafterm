@@ -1,11 +1,17 @@
 package qafterm
 
 import (
+	"fmt"
+	"math"
 	"os"
 	"os/exec"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/x/vt"
 )
 
 // startTestShell starts a session running a deterministic shell script
@@ -149,6 +155,55 @@ func TestSessionScrollback(t *testing.T) {
 	}
 }
 
+func TestViewScrollbackOffsets(t *testing.T) {
+	ses := &Session{emu: vt.NewSafeEmulator(8, 3)}
+	t.Cleanup(func() { _ = ses.emu.Close() })
+	write := func(output string) {
+		t.Helper()
+		if _, err := ses.emu.Write([]byte(output)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkView := func(t *testing.T, offset int, want []string) {
+		t.Helper()
+		var got []string
+		for _, row := range ses.View(offset) {
+			got = append(got, strings.TrimSpace(rowText(row)))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("View(%d) = %q, want %q", offset, got, want)
+		}
+	}
+
+	write("1\r\n2\r\n3")
+	t.Run("empty history", func(t *testing.T) {
+		checkView(t, math.MaxInt, []string{"1", "2", "3"})
+	})
+	write("\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12")
+	if got := ses.ScrollbackLen(); got != 9 {
+		t.Fatalf("scrollback length = %d, want 9", got)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		offset int
+		want   []string
+	}{
+		{"live screen", 0, []string{"10", "11", "12"}},
+		{"negative offset", math.MinInt, []string{"10", "11", "12"}},
+		{"history and live screen", 2, []string{"8", "9", "10"}},
+		{"one screenful", 3, []string{"7", "8", "9"}},
+		{"past one screenful", 4, []string{"6", "7", "8"}},
+		{"past two screenfuls", 7, []string{"3", "4", "5"}},
+		{"oldest screenful", 9, []string{"1", "2", "3"}},
+		{"past oldest screenful", math.MaxInt, []string{"1", "2", "3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkView(t, tc.offset, tc.want)
+		})
+	}
+}
+
 func TestSessionDamageReportsChangedRows(t *testing.T) {
 	ses := startTestShell(t, "printf 'first\\n'; sleep 0.3; printf 'second\\n'; sleep 5")
 	if !waitFor(t, 3*time.Second, func() bool {
@@ -156,7 +211,7 @@ func TestSessionDamageReportsChangedRows(t *testing.T) {
 	}) {
 		t.Fatalf("first line missing:\n%s", screenText(ses))
 	}
-	// Draining the damage must eventually report the row that changed.
+	// Polling Damage must eventually report the row that changed.
 	changed := false
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -180,15 +235,30 @@ func TestSessionResize(t *testing.T) {
 	if ses.Cols() != 40 || ses.Rows() != 6 {
 		t.Fatalf("initial size = %dx%d", ses.Cols(), ses.Rows())
 	}
+	ses.Snapshot()
 	if err := ses.Resize(100, 24); err != nil {
 		t.Fatalf("resize: %v", err)
 	}
 	if ses.Cols() != 100 || ses.Rows() != 24 {
 		t.Fatalf("size after resize = %dx%d", ses.Cols(), ses.Rows())
 	}
+	for range 2 {
+		got := ses.Damage()
+		if len(got) != 24 {
+			t.Fatalf("Damage after resize = %v, want all 24 rows", got)
+		}
+		for i, row := range got {
+			if row != i {
+				t.Fatalf("Damage after resize = %v, want indices 0 through 23", got)
+			}
+		}
+	}
+	ses.Snapshot()
+	checkDamage(t, ses)
 	if err := ses.Resize(0, 0); err == nil {
 		t.Fatal("resize to zero must fail")
 	}
+	checkDamage(t, ses)
 }
 
 func TestSessionKeyInput(t *testing.T) {
@@ -260,6 +330,48 @@ func TestSessionChildExitSignalsDone(t *testing.T) {
 		}
 	}) {
 		t.Fatal("session did not report the child exit")
+	}
+	if code, ok := ses.ExitCode(); !ok || code != 3 {
+		t.Fatalf("ExitCode() = (%d, %t), want (3, true)", code, ok)
+	}
+}
+
+func TestSessionSuccessfulExit(t *testing.T) {
+	ses := startTestShell(t, "exit 0")
+	select {
+	case <-ses.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("session did not report the child exit")
+	}
+	if code, ok := ses.ExitCode(); !ok || code != 0 {
+		t.Fatalf("ExitCode() = (%d, %t), want (0, true)", code, ok)
+	}
+}
+
+func TestCloseReapsRunningShell(t *testing.T) {
+	ses := startTestShell(t, "trap '' HUP; echo ready; while :; do read line; done")
+	if !waitFor(t, 3*time.Second, func() bool {
+		return strings.Contains(screenText(ses), "ready")
+	}) {
+		t.Fatal("shell did not start")
+	}
+	if code, ok := ses.ExitCode(); ok {
+		t.Fatalf("ExitCode() = (%d, true) while shell is running", code)
+	}
+	pid := ses.cmd.Process.Pid
+	if err := ses.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if code, ok := ses.ExitCode(); !ok || code != -1 {
+		t.Fatalf("ExitCode() = (%d, %t), want (-1, true)", code, ok)
+	}
+	if runtime.GOOS == "linux" {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d/stat", pid)); !os.IsNotExist(err) {
+			t.Fatalf("shell PID %d still present after Close (stat error: %v)", pid, err)
+		}
+	}
+	if err := ses.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
 	}
 }
 

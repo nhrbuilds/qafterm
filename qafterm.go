@@ -28,8 +28,7 @@
 //	go func() {
 //		for {
 //			rows := ses.View(0) // viewport rows
-//			changed := ses.Damage()
-//			render(rows, changed)
+//			render(rows)
 //			time.Sleep(16 * time.Millisecond)
 //		}
 //	}()
@@ -58,7 +57,7 @@ type Config struct {
 	// user's login shell from the password database, then /bin/sh.
 	Shell string
 	// Args are the arguments passed to the shell. When empty the shell is
-	// started as a login shell ("-l") if it supports it, otherwise bare.
+	// started without arguments.
 	Args []string
 	// Dir is the working directory of the shell. Empty means the current
 	// working directory.
@@ -88,6 +87,7 @@ type Session struct {
 	ptmx   *os.File
 	cmd    *exec.Cmd
 	done   chan struct{}
+	reaped chan struct{}
 	closed chan struct{}
 
 	// emuMu serializes every emulator access that can run concurrently with
@@ -103,10 +103,8 @@ type Session struct {
 	alt   bool
 	cwd   string
 
-	// Damage tracking: the fingerprint of every row of the last snapshot.
+	// Hashes of the rows last returned by Snapshot or View.
 	hashes []uint64
-	// rows is the height of the viewport the hashes describe.
-	rows int
 	// palette maps the emulator's palette colors to their indexes.
 	palette map[uint32]int
 	// modes holds the terminal modes the program enabled.
@@ -160,8 +158,8 @@ func Start(cfg Config) (*Session, error) {
 		ptmx:   ptmx,
 		cmd:    cmd,
 		done:   make(chan struct{}),
+		reaped: make(chan struct{}),
 		closed: make(chan struct{}),
-		rows:   rows,
 		modes:  map[ansi.Mode]bool{},
 	}
 	s.emu.SetScrollbackSize(history)
@@ -175,6 +173,10 @@ func Start(cfg Config) (*Session, error) {
 	})
 	go s.pumpOutput()
 	go s.pumpInput()
+	go func() {
+		_ = cmd.Wait()
+		close(s.reaped)
+	}()
 	return s, nil
 }
 
@@ -253,7 +255,10 @@ func loginShell() string {
 
 // pumpOutput moves bytes from the PTY into the emulator.
 func (s *Session) pumpOutput() {
-	defer close(s.done)
+	defer func() {
+		<-s.reaped
+		close(s.done)
+	}()
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := s.ptmx.Read(buf)
@@ -312,13 +317,26 @@ func (s *Session) pumpInput() {
 	}
 }
 
-// Done is closed when the shell exits.
+// Done is closed after the shell is reaped and the PTY output pump finishes.
 func (s *Session) Done() <-chan struct{} { return s.done }
+
+// ExitCode reports the shell's exit code and whether its exit status is
+// available. A shell terminated by a signal has an exit code of -1.
+func (s *Session) ExitCode() (int, bool) {
+	select {
+	case <-s.reaped:
+		if state := s.cmd.ProcessState; state != nil {
+			return state.ExitCode(), true
+		}
+	default:
+	}
+	return 0, false
+}
 
 // Close terminates the session and releases the pseudo-terminal. The
 // emulator itself is shut down by the input pump (see pumpInput); Close
-// kills the shell, closes the PTY, waits for the output pump, and then
-// wakes the input pump so nothing stays parked.
+// kills the shell, closes the PTY, waits for the shell to be reaped and
+// the output pump to stop, then wakes the input pump.
 func (s *Session) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
@@ -327,6 +345,7 @@ func (s *Session) Close() error {
 			_ = s.cmd.Process.Kill()
 		}
 		err = s.ptmx.Close()
+		<-s.reaped
 		// The output pump stops once the PTY is closed (a reply it is still
 		// writing keeps draining through the input pump's loop above). Wait
 		// for it BEFORE the wake byte: then the input pump's very next loop
@@ -362,11 +381,12 @@ func (s *Session) Resize(cols, rows int) error {
 	if err := pty.Setsize(s.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)}); err != nil {
 		return err
 	}
-	s.sendInput(func() { s.emu.Resize(cols, rows) })
-	s.mu.Lock()
-	s.rows = rows
-	s.hashes = nil
-	s.mu.Unlock()
+	s.sendInput(func() {
+		s.emu.Resize(cols, rows)
+		s.mu.Lock()
+		s.hashes = nil
+		s.mu.Unlock()
+	})
 	return nil
 }
 
