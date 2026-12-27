@@ -18,6 +18,9 @@ import (
 // instead of an interactive login shell.
 func startTestShell(t *testing.T, script string) *Session {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("creack/pty does not provide a Windows PTY")
+	}
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX shell available")
 	}
@@ -385,6 +388,9 @@ func TestStartRejectsBadShellAndDir(t *testing.T) {
 }
 
 func TestStartUsesCurrentDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creack/pty does not provide a Windows PTY")
+	}
 	dir := t.TempDir()
 	old, err := os.Getwd()
 	if err != nil {

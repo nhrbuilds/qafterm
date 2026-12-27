@@ -70,14 +70,18 @@ type Config struct {
 	Cols int
 	Rows int
 	// Scrollback is the number of history lines kept. Zero means the
-	// emulator default (10000); negative disables scrollback.
+	// default (up to 10000); negative disables scrollback. The effective
+	// limit may be lower in wide terminals to bound memory.
 	Scrollback int
 }
 
 const (
-	defaultCols    = 80
-	defaultRows    = 24
-	defaultHistory = 10000
+	defaultCols     = 80
+	defaultRows     = 24
+	defaultHistory  = 10000
+	maxDimension    = 1024
+	maxScreenCells  = 100000
+	maxHistoryCells = 500000
 )
 
 // Session is a running shell attached to a pseudo-terminal.
@@ -94,7 +98,11 @@ type Session struct {
 	// the shutdown below (pump writes, host input, resize). The input pump's
 	// Read stays outside: its goroutine owns the shutdown, so Read can never
 	// overlap Emulator.Close by construction.
-	emuMu sync.Mutex
+	emuMu        sync.Mutex
+	ptyMu        sync.Mutex
+	output       outputFilter
+	historyLimit int
+	historyWidth int
 	// closing is set by Close; input methods no-op afterwards.
 	closing atomic.Bool
 
@@ -135,6 +143,9 @@ func Start(cfg Config) (*Session, error) {
 	if rows <= 0 {
 		rows = defaultRows
 	}
+	if err := validateSize(cols, rows); err != nil {
+		return nil, err
+	}
 	history := cfg.Scrollback
 	if history == 0 {
 		history = defaultHistory
@@ -162,7 +173,8 @@ func Start(cfg Config) (*Session, error) {
 		closed: make(chan struct{}),
 		modes:  map[ansi.Mode]bool{},
 	}
-	s.emu.SetScrollbackSize(history)
+	s.historyLimit = min(history, defaultHistory)
+	s.updateHistoryLimit(cols)
 	s.emu.SetCallbacks(vt.Callbacks{
 		Bell:             func() { s.mu.Lock(); s.bell = true; s.mu.Unlock() },
 		Title:            func(t string) { s.mu.Lock(); s.title = t; s.mu.Unlock() },
@@ -264,13 +276,39 @@ func (s *Session) pumpOutput() {
 		n, err := s.ptmx.Read(buf)
 		if n > 0 {
 			s.emuMu.Lock()
-			_, _ = s.emu.Write(buf[:n])
+			s.writeOutput(buf[:n])
 			s.emuMu.Unlock()
 		}
 		if err != nil {
 			return
 		}
 	}
+}
+
+// writeOutput runs with emuMu held.
+func (s *Session) writeOutput(data []byte) {
+	if filtered := s.output.filter(data); len(filtered) != 0 {
+		_, _ = s.emu.Write(filtered)
+	}
+	if s.historyLimit == 0 {
+		s.emu.ClearScrollback()
+	}
+}
+
+func validateSize(cols, rows int) error {
+	if cols <= 0 || rows <= 0 || cols > maxDimension || rows > maxDimension || cols*rows > maxScreenCells {
+		return fmt.Errorf("invalid terminal size %dx%d (limit: %d per dimension and %d cells)", cols, rows, maxDimension, maxScreenCells)
+	}
+	return nil
+}
+
+func (s *Session) updateHistoryLimit(cols int) {
+	if cols <= s.historyWidth {
+		return
+	}
+	s.historyWidth = cols
+	// VT treats a zero or negative limit as the default or a no-op.
+	s.emu.SetScrollbackSize(max(1, min(s.historyLimit, maxHistoryCells/cols)))
 }
 
 // pumpInput moves bytes the emulator produced (key presses, mouse reports)
@@ -344,7 +382,9 @@ func (s *Session) Close() error {
 		if s.cmd != nil && s.cmd.Process != nil {
 			_ = s.cmd.Process.Kill()
 		}
+		s.ptyMu.Lock()
 		err = s.ptmx.Close()
+		s.ptyMu.Unlock()
 		<-s.reaped
 		// The output pump stops once the PTY is closed (a reply it is still
 		// writing keeps draining through the input pump's loop above). Wait
@@ -375,18 +415,26 @@ func (s *Session) Close() error {
 
 // Resize changes the terminal size, informing the shell through the PTY.
 func (s *Session) Resize(cols, rows int) error {
-	if cols <= 0 || rows <= 0 {
-		return fmt.Errorf("invalid size %dx%d", cols, rows)
-	}
-	if err := pty.Setsize(s.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)}); err != nil {
+	if err := validateSize(cols, rows); err != nil {
 		return err
 	}
-	s.sendInput(func() {
-		s.emu.Resize(cols, rows)
-		s.mu.Lock()
-		s.hashes = nil
-		s.mu.Unlock()
-	})
+	s.emuMu.Lock()
+	defer s.emuMu.Unlock()
+	s.ptyMu.Lock()
+	if s.closing.Load() {
+		s.ptyMu.Unlock()
+		return os.ErrClosed
+	}
+	err := pty.Setsize(s.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+	s.ptyMu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.updateHistoryLimit(cols)
+	s.emu.Resize(cols, rows)
+	s.mu.Lock()
+	s.hashes = nil
+	s.mu.Unlock()
 	return nil
 }
 
@@ -398,7 +446,9 @@ func (s *Session) sendInput(fn func()) {
 	}
 	s.emuMu.Lock()
 	defer s.emuMu.Unlock()
-	fn()
+	if !s.closing.Load() {
+		fn()
+	}
 }
 
 // Cols and Rows report the current terminal size.
@@ -484,6 +534,11 @@ func (s *Session) ScrollbackLen() int { return s.emu.ScrollbackLen() }
 
 // MaxScrollback reports the scrollback limit.
 func (s *Session) MaxScrollback() int {
+	s.emuMu.Lock()
+	defer s.emuMu.Unlock()
+	if s.historyLimit == 0 {
+		return 0
+	}
 	sb := s.emu.Scrollback()
 	if sb == nil {
 		return 0

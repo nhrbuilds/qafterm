@@ -28,6 +28,9 @@ What qafterm adds is the layer a **GUI host** needs and no library provides:
 
 Everything is pure Go and CGO-free.
 
+The process backend is a Unix PTY. The emulator and renderer-facing tests
+can run on Windows, but starting a local session there is not supported.
+
 ## Install
 
 ```bash
@@ -108,6 +111,14 @@ _ = ses.Mouse(qafterm.MouseEvent{
 - **Keys go through the emulator.** The emulator owns the terminal's modes
   (application cursor keys, keypad mode, mouse reporting), so key encoding
   stays correct without duplicating that logic.
+- **Program output is display data.** It cannot change the host clipboard,
+  create clickable links, or trigger automatic replies on shell input. OSC
+  title and working-directory metadata is bounded and remains untrusted;
+  do not use it to make security decisions. Bidi control characters and
+  oversized grapheme clusters are suppressed or simplified.
+- **Screen and history are bounded.** Dimensions are limited to 1024 cells
+  per axis and 100,000 screen cells. Scrollback keeps at most 10,000 lines,
+  further reduced in wide sessions to bound the retained cell count.
 
 ## Roadmap
 
